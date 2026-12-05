@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/cli",
+    "crates/eth-telemetry-el",
     "crates/evm2",
     "crates/macros",
     "crates/eest",

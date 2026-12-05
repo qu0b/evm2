@@ -143,6 +143,7 @@ use derive_where::derive_where;
 pub mod r#async;
 pub mod config;
 pub mod env;
+pub mod frame_telemetry;
 pub mod handler;
 pub mod inspector;
 pub mod precompile;
@@ -276,6 +277,8 @@ pub struct Evm<'a, T: EvmTypesHost> {
     #[derive_where(skip)]
     send_types: Option<ErasedTypeIds>,
     pub(crate) frame_tx: Option<frame::FrameTransactionRuntime>,
+    #[derive_where(skip)]
+    pub(crate) frame_telemetry: Option<Box<dyn frame_telemetry::FrameTelemetrySink + 'a>>,
 }
 
 impl<'a, T: EvmTypes> Evm<'a, T> {
@@ -404,6 +407,7 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             #[cfg(feature = "async")]
             send_types: None,
             frame_tx: None,
+            frame_telemetry: None,
         }
     }
 
@@ -1050,6 +1054,39 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
             && let Some(log) = eip7708_transfer_log(from, to, value)
         {
             self.log(log);
+        }
+    }
+
+    /// Installs a zero-overhead opt-in EIP-8141 frame telemetry sink.
+    #[inline]
+    pub fn set_frame_telemetry<S: frame_telemetry::FrameTelemetrySink + 'a>(&mut self, sink: S) {
+        self.frame_telemetry = Some(Box::new(sink));
+    }
+
+    /// Removes and returns the installed EIP-8141 frame telemetry sink, if any.
+    #[inline]
+    pub fn take_frame_telemetry(
+        &mut self,
+    ) -> Option<Box<dyn frame_telemetry::FrameTelemetrySink + 'a>> {
+        self.frame_telemetry.take()
+    }
+
+    /// Returns a mutable reference to the installed EIP-8141 frame telemetry sink, if any.
+    #[inline]
+    pub fn frame_telemetry_mut(
+        &mut self,
+    ) -> Option<&mut (dyn frame_telemetry::FrameTelemetrySink + 'a)> {
+        self.frame_telemetry.as_deref_mut()
+    }
+
+    /// Runs `f` with the installed frame telemetry sink, if any.
+    #[inline]
+    pub(crate) fn with_frame_telemetry<F: FnOnce(&mut dyn frame_telemetry::FrameTelemetrySink)>(
+        &mut self,
+        f: F,
+    ) {
+        if let Some(sink) = self.frame_telemetry.as_deref_mut() {
+            f(sink);
         }
     }
 

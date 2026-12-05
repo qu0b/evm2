@@ -1,0 +1,20 @@
+[package]
+name = "eth-telemetry-el"
+description = "Reusable Rust emitter for Ethereum eth.el.* EIP-8141 frame & verification telemetry (eth.telemetry/0.6 & 0.5)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+evm2 = { path = "../evm2", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "secp256k1"] }
+flate2 = "1"
+prost = "0.13"
+ureq = { version = "3", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+alloy-eips = { workspace = true, features = ["k256"] }
+serde_json = { workspace = true, features = ["std"] }

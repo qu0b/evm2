@@ -8,6 +8,7 @@ use crate::{
     evm::{
         FrameTransactionResult, StateCheckpoint,
         frame::FrameTransactionRuntime,
+        frame_telemetry::{FrameDispatchInfo, FrameEvalPath, FrameVerifySource},
         handler::{DefaultTxHandlerHooks, TxHandlerHooks},
     },
     interpreter::{
@@ -187,8 +188,17 @@ pub fn handle<T: EvmTypes>(req: TxRequest<'_, '_, T, TxEip8141>) -> HandlerResul
 pub fn handle_with_hooks<T: EvmTypes, H: TxHandlerHooks<T>>(
     mut req: TxRequest<'_, '_, T, TxEip8141>,
 ) -> HandlerResult<TxResult<T>> {
-    let prepared = prepare_with_hooks::<T, H>(&mut req)?;
-    execute_prepared::<T, H>(req, prepared)
+    let tx = (*req.tx.inner()).clone();
+    req.host.with_frame_telemetry(|s| s.on_tx_start(&tx));
+    let prepared = match prepare_with_hooks::<T, H>(&mut req) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            req.host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+            return Err(err);
+        }
+    };
+    let result = execute_prepared::<T, H>(req, prepared);
+    result
 }
 
 /// Validates an EIP-8141 transaction and applies its pre-execution handler hook.
@@ -198,90 +208,106 @@ pub fn prepare_with_hooks<T: EvmTypes, H: TxHandlerHooks<T>>(
     prepare_impl::<T, H>(req, false)
 }
 
+/// Validates an EIP-8141 transaction and prechecks native proof frames so execution reuses cached
+/// verification results.
+pub fn prepare_with_prechecked_proofs<T: EvmTypes, H: TxHandlerHooks<T>>(
+    req: &mut TxRequest<'_, '_, T, TxEip8141>,
+) -> HandlerResult<PreparedFrameTx> {
+    prepare_impl::<T, H>(req, true)
+}
+
 fn prepare_impl<T: EvmTypes, H: TxHandlerHooks<T>>(
     req: &mut TxRequest<'_, '_, T, TxEip8141>,
     precheck_native_proofs: bool,
 ) -> HandlerResult<PreparedFrameTx> {
     let host = &mut *req.host;
     let tx = *req.tx.inner();
-    validate_chain_id(host.version(), Some(tx.chain_id), false)?;
-    if !host.feature(EvmFeatures::EIP8141) {
-        return Err(HandlerError::UnsupportedTransactionType(6));
-    }
-    // Check fees, blobs, nonces and gas limits before frame structure and signatures.
-    let gas = match req.frame_gas {
-        Some(reservation) if reservation.tx == tx => reservation.gas,
-        _ => FrameGas::calculate(tx, host.version())
-            .map_err(|_| invalid(FrameTransactionError::PaymentOverflow))?,
-    };
-    let blob_charge = U256::from(tx.blob_versioned_hashes.len())
-        .checked_mul(U256::from(DATA_GAS_PER_BLOB))
-        .and_then(|v| v.checked_mul(host.block.blob_basefee))
-        .ok_or(invalid(FrameTransactionError::BaseFeeOverflow))?;
-    let max_gas = U256::from(gas.maximum);
-    let base_fee = host.block.basefee;
-    let required_max_fee = if host.feature(EvmFeatures::BASE_FEE_CHECK) {
-        max_gas
-            .checked_mul(base_fee)
-            .and_then(|v| v.checked_add(blob_charge))
-            .ok_or(invalid(FrameTransactionError::BaseFeeOverflow))?
-    } else {
-        // Relax the execution base-fee budget check while retaining the blob charge.
-        max_gas
-            .saturating_mul(base_fee)
-            .saturating_add(blob_charge)
-            .min(tx.fees.max_fee)
-            .max(blob_charge)
-    };
-    let budget_left = tx.fees.max_fee.checked_sub(required_max_fee).ok_or(
-        HandlerError::FrameFeeBudgetTooLow { required: required_max_fee, got: tx.fees.max_fee },
-    )?;
-    if tx.blob_versioned_hashes.iter().any(|h| h[0] != VERSIONED_HASH_VERSION_KZG) {
-        return Err(HandlerError::BlobVersionNotSupported);
-    }
-    if tx.blob_versioned_hashes.len() > host.version().max_blobs_per_tx {
-        return Err(HandlerError::TooManyBlobs {
-            have: tx.blob_versioned_hashes.len(),
-            max: host.version().max_blobs_per_tx,
-        });
-    }
-    let keyed_nonces = host.feature(EvmFeatures::EIP8250);
-    if tx.nonce == u64::MAX
-        && !(keyed_nonces && tx.nonce_keys.as_ref().is_some_and(|keys| !keys.is_empty()))
-    {
-        return Err(HandlerError::NonceOverflow);
-    }
-    if tx.nonce_keys.is_some() != keyed_nonces {
-        return Err(invalid(FrameTransactionError::NoncePayloadMismatch));
-    }
-    if let Some(keys) = &tx.nonce_keys {
-        validate_nonce_keys(keys).map_err(|_| {
-            invalid(if keys.len() > MAX_NONCE_KEYS {
-                FrameTransactionError::TooManyNonceKeys
-            } else {
-                FrameTransactionError::NonceKeysNotIncreasing
-            })
-        })?;
-    }
-    if tx.frames.is_empty() || tx.frames.len() > MAX_FRAMES {
-        return Err(invalid(FrameTransactionError::InvalidFrameCount));
-    }
-    validate_tx_gas_limit_cap(host.version(), gas.maximum)?;
-    if gas.execution > host.version().tx_gas_limit_cap {
-        return Err(HandlerError::TxGasLimitGreaterThanCap {
-            gas_limit: gas.execution,
-            cap: host.version().tx_gas_limit_cap,
-        });
-    }
-    validate_block_gas_limit(host.version(), gas.execution.max(gas.state), host.block.gas_limit)?;
-    validate_structure(tx, host.feature(EvmFeatures::EIP7906))?;
-    // The requested tip product can exceed U256 even when the signed budget is valid.
-    // Saturating before the minimum preserves the arbitrary-precision result.
-    let max_priority_fee =
-        tx.fees.max_priority_fee_per_gas.saturating_mul(max_gas).min(budget_left);
-    let max_cost = required_max_fee + max_priority_fee;
-    let gas_price = (max_cost - blob_charge) / max_gas;
+    host.with_frame_telemetry(|s| s.on_static_checks_start());
+    let check_res = (|| -> HandlerResult<(FrameGas, U256, U256, U256, U256, U256)> {
+        validate_chain_id(host.version(), Some(tx.chain_id), false)?;
+        if !host.feature(EvmFeatures::EIP8141) {
+            return Err(HandlerError::UnsupportedTransactionType(6));
+        }
+        // Check fees, blobs, nonces and gas limits before frame structure and signatures.
+        let gas = match req.frame_gas {
+            Some(reservation) if reservation.tx == tx => reservation.gas,
+            _ => FrameGas::calculate(tx, host.version())
+                .map_err(|_| invalid(FrameTransactionError::PaymentOverflow))?,
+        };
+        let blob_charge = U256::from(tx.blob_versioned_hashes.len())
+            .checked_mul(U256::from(DATA_GAS_PER_BLOB))
+            .and_then(|v| v.checked_mul(host.block.blob_basefee))
+            .ok_or(invalid(FrameTransactionError::BaseFeeOverflow))?;
+        let max_gas = U256::from(gas.maximum);
+        let base_fee = host.block.basefee;
+        let required_max_fee = if host.feature(EvmFeatures::BASE_FEE_CHECK) {
+            max_gas
+                .checked_mul(base_fee)
+                .and_then(|v| v.checked_add(blob_charge))
+                .ok_or(invalid(FrameTransactionError::BaseFeeOverflow))?
+        } else {
+            // Relax the execution base-fee budget check while retaining the blob charge.
+            max_gas
+                .saturating_mul(base_fee)
+                .saturating_add(blob_charge)
+                .min(tx.fees.max_fee)
+                .max(blob_charge)
+        };
+        let budget_left = tx.fees.max_fee.checked_sub(required_max_fee).ok_or(
+            HandlerError::FrameFeeBudgetTooLow { required: required_max_fee, got: tx.fees.max_fee },
+        )?;
+        if tx.blob_versioned_hashes.iter().any(|h| h[0] != VERSIONED_HASH_VERSION_KZG) {
+            return Err(HandlerError::BlobVersionNotSupported);
+        }
+        if tx.blob_versioned_hashes.len() > host.version().max_blobs_per_tx {
+            return Err(HandlerError::TooManyBlobs {
+                have: tx.blob_versioned_hashes.len(),
+                max: host.version().max_blobs_per_tx,
+            });
+        }
+        let keyed_nonces = host.feature(EvmFeatures::EIP8250);
+        if tx.nonce == u64::MAX
+            && !(keyed_nonces && tx.nonce_keys.as_ref().is_some_and(|keys| !keys.is_empty()))
+        {
+            return Err(HandlerError::NonceOverflow);
+        }
+        if tx.nonce_keys.is_some() != keyed_nonces {
+            return Err(invalid(FrameTransactionError::NoncePayloadMismatch));
+        }
+        if let Some(keys) = &tx.nonce_keys {
+            validate_nonce_keys(keys).map_err(|_| {
+                invalid(if keys.len() > MAX_NONCE_KEYS {
+                    FrameTransactionError::TooManyNonceKeys
+                } else {
+                    FrameTransactionError::NonceKeysNotIncreasing
+                })
+            })?;
+        }
+        if tx.frames.is_empty() || tx.frames.len() > MAX_FRAMES {
+            return Err(invalid(FrameTransactionError::InvalidFrameCount));
+        }
+        validate_tx_gas_limit_cap(host.version(), gas.maximum)?;
+        if gas.execution > host.version().tx_gas_limit_cap {
+            return Err(HandlerError::TxGasLimitGreaterThanCap {
+                gas_limit: gas.execution,
+                cap: host.version().tx_gas_limit_cap,
+            });
+        }
+        validate_block_gas_limit(host.version(), gas.execution.max(gas.state), host.block.gas_limit)?;
+        validate_structure(tx, host.feature(EvmFeatures::EIP7906))?;
+        // The requested tip product can exceed U256 even when the signed budget is valid.
+        // Saturating before the minimum preserves the arbitrary-precision result.
+        let max_priority_fee =
+            tx.fees.max_priority_fee_per_gas.saturating_mul(max_gas).min(budget_left);
+        let max_cost = required_max_fee + max_priority_fee;
+        let gas_price = (max_cost - blob_charge) / max_gas;
+        Ok((gas, base_fee, blob_charge, max_cost, gas_price, max_gas))
+    })();
+    host.with_frame_telemetry(|s| s.on_static_checks_end());
+    let (gas, base_fee, blob_charge, max_cost, gas_price, _max_gas) = check_res?;
+    host.with_frame_telemetry(|s| s.on_sig_hash_start());
     let signature_hash = tx.signature_hash();
+    host.with_frame_telemetry(|s| s.on_sig_hash_end());
     let verified_native_proofs =
         if precheck_native_proofs { verify_native_proofs(host, tx, signature_hash)? } else { 0 };
     if host.feature(EvmFeatures::NONCE_CHECK)
@@ -322,9 +348,34 @@ pub fn execute_prepared<T: EvmTypes, H: TxHandlerHooks<T>>(
     prepared: PreparedFrameTx,
 ) -> HandlerResult<TxResult<T>> {
     req.host.with_frame_execution(|host| {
-        let result = execute_frames(host, &prepared, None)?;
-        let result = H::settle_frame_transaction(host, req.envelope, &prepared, result)?;
+        let tx = prepared.payload.clone();
+        let result = match execute_frames(host, &prepared, None) {
+            Ok(result) => {
+                host.with_frame_telemetry(|s| s.on_frames_end(&tx, result.frame.as_ref(), None));
+                result
+            }
+            Err(err) => {
+                host.with_frame_telemetry(|s| s.on_frames_end(&tx, None, Some(&err)));
+                host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+                return Err(err);
+            }
+        };
+        host.with_frame_telemetry(|s| s.on_settlement_start());
+        let settle_res = H::settle_frame_transaction(host, req.envelope, &prepared, result);
+        host.with_frame_telemetry(|s| s.on_settlement_end());
+        let result = match settle_res {
+            Ok(result) => result,
+            Err(err) => {
+                host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+                return Err(err);
+            }
+        };
         host.inspect_frame(|inspector, host| inspector.frame_transaction_end(&result, host));
+        let tx_gas_used = result.tx_gas_used();
+        let state_gas_spent = result.state_gas_spent;
+        host.with_frame_telemetry(|s| {
+            s.on_tx_end(&tx, Some(tx_gas_used), Some(state_gas_spent), None)
+        });
         Ok(result)
     })
 }
@@ -363,17 +414,44 @@ fn validate_prefix_with_hooks<T: EvmTypes, H: TxHandlerHooks<T>>(
     mut req: TxRequest<'_, '_, T, TxEip8141>,
     prefix_end: usize,
 ) -> HandlerResult<FrameValidationResult> {
+    let tx = (*req.tx.inner()).clone();
+    req.host.with_frame_telemetry(|s| s.on_tx_start(&tx));
     if prefix_end == 0 || prefix_end > req.tx.inner().frames.len() {
-        return Err(invalid(FrameTransactionError::PrefixOutOfBounds));
+        let err = invalid(FrameTransactionError::PrefixOutOfBounds);
+        req.host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+        return Err(err);
     }
-    let prepared = prepare_impl::<T, H>(&mut req, true)?;
+    let prepared = match prepare_impl::<T, H>(&mut req, true) {
+        Ok(p) => p,
+        Err(err) => {
+            req.host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+            return Err(err);
+        }
+    };
     req.host.with_frame_execution(|host| {
-        let result = execute_frames(host, &prepared, Some(prefix_end))?;
+        let result = match execute_frames(host, &prepared, Some(prefix_end)) {
+            Ok(result) => {
+                host.with_frame_telemetry(|s| s.on_frames_end(&tx, result.frame.as_ref(), None));
+                result
+            }
+            Err(err) => {
+                host.with_frame_telemetry(|s| s.on_frames_end(&tx, None, Some(&err)));
+                host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+                return Err(err);
+            }
+        };
         host.inspect_frame(|inspector, host| inspector.frame_transaction_end(&result, host));
         let frame = result.frame.as_ref().unwrap();
         if frame.receipts.len() != prefix_end {
-            return Err(invalid(FrameTransactionError::PrefixBoundaryMismatch));
+            let err = invalid(FrameTransactionError::PrefixBoundaryMismatch);
+            host.with_frame_telemetry(|s| s.on_tx_end(&tx, None, None, Some(&err)));
+            return Err(err);
         }
+        let tx_gas_used = result.tx_gas_used();
+        let state_gas_spent = result.state_gas_spent;
+        host.with_frame_telemetry(|s| {
+            s.on_tx_end(&tx, Some(tx_gas_used), Some(state_gas_spent), None)
+        });
         Ok(FrameValidationResult {
             payer: frame.payer,
             max_cost: prepared.max_cost,
@@ -471,6 +549,7 @@ fn execute_frames<T: EvmTypes>(
     host.inspect_frame(|inspector, host| {
         inspector.frame_transaction_start(tx, &prepared.gas, host)
     });
+    host.with_frame_telemetry(|s| s.on_frames_start(tx, &prepared.gas, prefix.is_some()));
     host.state.account(&tx.sender)?.warm();
     if host.feature(EvmFeatures::EIP3651) {
         host.state.prewarm(&host.block.beneficiary);
@@ -499,16 +578,20 @@ fn execute_frames<T: EvmTypes>(
         }
         let state = host.state.checkpoint();
         let rt = host.frame_tx.as_mut().unwrap();
+        let prev_sender_approved = rt.approval.sender_approved;
+        let prev_payer = rt.approval.payer;
         rt.current_frame_index = i;
-        rt.resolved_target = frame.resolved_target(tx.sender);
+        let resolved_target = frame.resolved_target(tx.sender);
+        rt.resolved_target = resolved_target;
         rt.state_gas_used.push(0);
         let gas_checkpoint = rt.state_gas_checkpoint();
         let log_start = host.logs().len();
         host.tx_env_mut().origin =
             if frame.mode == FrameMode::Sender { tx.sender } else { ENTRY_POINT };
         host.inspect_frame(|inspector, host| inspector.frame_start(i, frame, host));
+        host.with_frame_telemetry(|s| s.on_frame_start(i, frame, resolved_target));
         let (stop, execution, state_used, refund, output) =
-            execute_frame(host, tx, frame, prepared.verified_native_proofs & (1u64 << i) != 0)?;
+            execute_frame(host, tx, i, frame, prepared.verified_native_proofs & (1u64 << i) != 0)?;
         stops[i] = stop;
         // Pure frames cannot mutate state. Always discard their access-set touches so they
         // warm no account for subsequent frames, including after successful verification.
@@ -528,6 +611,7 @@ fn execute_frames<T: EvmTypes>(
             inspector.frame_end(i, receipts.last().unwrap(), &output, stop, host)
         });
         if !stop.is_success() {
+            host.with_frame_telemetry(|s| s.on_frame_end(i, stop, execution, state_used, 0, false));
             if frame.mode == FrameMode::Proof {
                 return Err(invalid(FrameTransactionError::ProofFrameFailed));
             }
@@ -547,7 +631,16 @@ fn execute_frames<T: EvmTypes>(
         if stop.is_success() {
             rt.commit_root_approval();
         }
-        if body.is_none() && stop.is_success() && rt.approval.payer.is_some() {
+        let sender_newly_approved = !prev_sender_approved && rt.approval.sender_approved;
+        let payer_newly_set = prev_payer.is_none() && rt.approval.payer.is_some();
+        let payer_is_some = rt.approval.payer.is_some();
+        let approve_scope = (sender_newly_approved as u8) | ((payer_newly_set as u8) << 1);
+        if stop.is_success() {
+            host.with_frame_telemetry(|s| {
+                s.on_frame_end(i, stop, execution, state_used, approve_scope, payer_newly_set)
+            });
+        }
+        if body.is_none() && stop.is_success() && payer_is_some {
             // EIP-7906 preserves the whole validation prefix, including any SENDER frames
             // executed before the payment approval survived its frame.
             body = Some(checkpoint(host, receipts.len(), false));
@@ -753,10 +846,23 @@ fn verify_native_proofs<T: EvmTypes>(
 fn execute_frame<T: EvmTypes>(
     host: &mut Evm<'_, T>,
     tx: &TxEip8141,
+    frame_index: usize,
     frame: &Frame,
     native_proof_verified: bool,
 ) -> HandlerResult<(InstrStop, u64, u64, i64, Bytes)> {
     if native_proof_verified {
+        host.with_frame_telemetry(|s| {
+            s.on_frame_dispatch(
+                frame_index,
+                FrameDispatchInfo {
+                    eval_path: FrameEvalPath::NativeVerifier,
+                    verify_source: FrameVerifySource::Cache,
+                    target_code_hash: None,
+                    is_delegated_7702: false,
+                    is_precompile: true,
+                },
+            );
+        });
         return Ok((
             InstrStop::Return,
             frame.limits.execution,
@@ -812,10 +918,12 @@ fn execute_frame<T: EvmTypes>(
             return Err(InstrStop::OpcodeNotFound.into());
         }
         let mut code_address = target;
+        let mut is_delegated_7702 = false;
         if !precompile
             && host.feature(EvmFeatures::EIP7702)
             && let Some(delegate) = code.eip7702_address()
         {
+            is_delegated_7702 = true;
             gas.spend(warm)?;
             let load = host.load_account(&delegate, true, gas.remaining() < cold)?;
             if load.is_cold {
@@ -841,9 +949,62 @@ fn execute_frame<T: EvmTypes>(
                 _ => None,
             };
             if let Some(cost) = cost {
+                host.with_frame_telemetry(|s| {
+                    s.on_frame_dispatch(
+                        frame_index,
+                        FrameDispatchInfo {
+                            eval_path: FrameEvalPath::StrippedAggregated,
+                            verify_source: FrameVerifySource::StrippedAggregated,
+                            target_code_hash: None,
+                            is_delegated_7702: false,
+                            is_precompile: true,
+                        },
+                    );
+                });
                 gas.spend(cost)?;
                 return Ok(MessageResultExt { stop: InstrStop::Return, gas, ..Default::default() });
             }
+        }
+        if host.frame_telemetry.is_some() {
+            let (eval_path, verify_source, target_code_hash) = if precompile {
+                (
+                    FrameEvalPath::NativeVerifier,
+                    if frame.mode == FrameMode::Proof {
+                        FrameVerifySource::Computed
+                    } else {
+                        FrameVerifySource::NotApplicable
+                    },
+                    None,
+                )
+            } else if code.original_byte_slice().is_empty() {
+                (
+                    FrameEvalPath::DefaultCode,
+                    FrameVerifySource::NotApplicable,
+                    Some(alloy_primitives::KECCAK256_EMPTY),
+                )
+            } else {
+                (
+                    FrameEvalPath::Evm,
+                    if frame.mode == FrameMode::Proof {
+                        FrameVerifySource::Computed
+                    } else {
+                        FrameVerifySource::NotApplicable
+                    },
+                    Some(code.hash_slow()),
+                )
+            };
+            host.with_frame_telemetry(|s| {
+                s.on_frame_dispatch(
+                    frame_index,
+                    FrameDispatchInfo {
+                        eval_path,
+                        verify_source,
+                        target_code_hash,
+                        is_delegated_7702,
+                        is_precompile: precompile,
+                    },
+                );
+            });
         }
         let mut message = MessageExt {
             kind: if matches!(frame.mode, FrameMode::Verify | FrameMode::Assert | FrameMode::Proof)
